@@ -8,19 +8,16 @@ import io
 
 app = FastAPI()
 
-# ==========================================
-# 1. LOAD AI MODELS
-# ==========================================
+# Load models globally at startup to prevent overhead on every request
 print("Loading YOLOv8 Nano...")
 yolo_model = YOLO("yolo11s.pt")
+
 print("Loading Depth Anything V2...")
 depth_estimator = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Small-hf")
 
-# ==========================================
-# 2. CONFIGURATION & CALIBRATION
-# ==========================================
+# Global calibration settings
 CALIBRATION_CONSTANT = 150
-DANGER_THRESHOLD_METERS = 2.0 # Set back to a normal 2 meters!
+DANGER_THRESHOLD_METERS = 2.0 
 
 @app.post("/predict")
 async def predict_frame(file: UploadFile = File(...)):
@@ -28,19 +25,19 @@ async def predict_frame(file: UploadFile = File(...)):
     pil_image = Image.open(io.BytesIO(contents)).convert("RGB")
     cv_image = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
     
+    # Generate depth map
     depth_output = depth_estimator(pil_image)
     depth_map = np.array(depth_output["depth"])
     image_width = depth_map.shape[1]
     
-    # --- STEP 3: RUN OBJECT DETECTION ---
-    # conf=0.6 means "Only tell me if you are 60% sure or higher"
+    # Run object detection
     results = yolo_model(cv_image, conf=0.4, imgsz=840)
     
     closest_distance = float('inf')
     closest_object_name = ""
     closest_direction = ""
     
-    # --- STEP 4: COMBINE DATA ---
+    # Map bounding boxes to the depth map to calculate distance per object
     for r in results:
         for box in r.boxes:
             class_id = int(box.cls[0])
@@ -50,6 +47,7 @@ async def predict_frame(file: UploadFile = File(...)):
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(depth_map.shape[1], x2), min(depth_map.shape[0], y2)
             
+            # Determine horizontal position for spatial audio feedback
             center_x = (x1 + x2) / 2
             if center_x < (image_width / 3):
                 direction = "on your left"
@@ -68,56 +66,47 @@ async def predict_frame(file: UploadFile = File(...)):
                 
             estimated_meters = CALIBRATION_CONSTANT / median_depth_value
             
-            # Print to terminal so YOU can see what is happening!
-            print(f"DEBUG: Found {english_name} {direction} at {estimated_meters:.2f}m")
+            # print(f"DEBUG: Found {english_name} {direction} at {estimated_meters:.2f}m")
             
             if estimated_meters < closest_distance:
                 closest_distance = estimated_meters
                 closest_object_name = english_name
                 closest_direction = direction
-# ... (Your existing YOLO loop finishes here) ...
 
-    # ==========================================
-    # --- STEP 4.5: THE "INVISIBLE BUMPER" FALLBACK ---
-    # If YOLO didn't find any dangerous objects, check the pure depth map!
-    # ==========================================
+    # Fallback: Central depth check
+    # Acts as an "invisible bumper" for unlabelled obstacles (walls, glass, etc.) that YOLO misses
     if closest_distance > DANGER_THRESHOLD_METERS:
-        # 1. Grab a square box right in the center of the screen (where the user is walking)
         height, width = depth_map.shape
-        y1, y2 = int(height * 0.3), int(height * 0.7) # Middle 40% of height
-        x1, x2 = int(width * 0.3), int(width * 0.7)   # Middle 40% of width
+        
+        # Sample the center 40% of the user's field of view
+        y1, y2 = int(height * 0.3), int(height * 0.7) 
+        x1, x2 = int(width * 0.3), int(width * 0.7)   
         
         center_region = depth_map[y1:y2, x1:x2]
         
-        # 2. Calculate the depth of whatever is in front of the camera
         median_center_depth = np.median(center_region)
         if median_center_depth == 0: 
             median_center_depth = 0.001
             
         center_meters = CALIBRATION_CONSTANT / median_center_depth
         
-        # 3. If there is a wall/door close by, override YOLO!
         if center_meters <= DANGER_THRESHOLD_METERS:
-            print(f"DEBUG: YOLO missed it, but Depth Map found an obstacle at {center_meters:.2f}m!")
+            # print(f"DEBUG: YOLO missed it, but depth map found an obstacle at {center_meters:.2f}m")
             closest_distance = center_meters
             closest_object_name = "large obstacle"
             closest_direction = "dead ahead"
 
-    # --- STEP 5: NEW EXPLORE MODE LOGIC ---
-    # ... (Keep your existing Step 5 code here) ...
-    # --- STEP 5: NEW EXPLORE MODE LOGIC ---
+    # Construct response payload
     if closest_distance != float('inf'):
-  # Force it to be a standard Python float
+        # Cast to standard Python types to prevent FastAPI serialization errors
         dist_rounded = float(round(closest_distance, 1))
-        
-        # Force it to be a standard Python boolean
         is_danger = bool(closest_distance <= DANGER_THRESHOLD_METERS)
         
         if is_danger:
             status = "danger"
             warning_msg = f"Warning! {closest_object_name} {closest_direction} is {dist_rounded} meters away."
         else:
-            status = "info" # It is safe, but we still tell the phone about it
+            status = "info" 
             warning_msg = f"I see a {closest_object_name} {closest_direction} at {dist_rounded} meters."
 
         return {
@@ -137,4 +126,3 @@ async def predict_frame(file: UploadFile = File(...)):
         "distance_meters": 99.9,
         "message": "Path is clear."
     }
-#uvicorn main:app --host 0.0.0.0 --port 5000 --reload
